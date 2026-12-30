@@ -15,6 +15,7 @@ import json
 import logging
 import requests
 import sched
+from fnmatch import fnmatchcase
 from hashlib import sha256
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,7 +88,9 @@ class MorphOvumSkill(Skill):
     ##################################################################
     def is_allowed(self, message):
         # user_id is the account's full id. The display name in message.user can be set to anything
-        if message.user_id not in (self.config.get('allowed_users') or []):
+        # Entries can hold a wildcard: '*' is everyone, '*:example.org' everyone on that server
+        allowed_users = self.config.get('allowed_users') or []
+        if not any(fnmatchcase(message.user_id or '', pattern) for pattern in allowed_users):
             return False
         allowed_rooms = self.config.get('allowed_rooms')
         return not allowed_rooms or message.target in allowed_rooms
