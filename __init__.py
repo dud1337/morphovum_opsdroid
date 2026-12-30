@@ -16,6 +16,13 @@ import requests
 import sched
 from hashlib import sha256
 
+# Commands that only read what is playing. Everything else needs an allowed user
+PUBLIC_COMMANDS = {
+    'music_currenttrack', 'music_currentplaylist', 'music_history',
+    'ambience_currenttrack', 'ambience_currentplaylist', 'ambience_history',
+    'playlist_ls'
+}
+
 class MorphOvumSkill(Skill):
     def __init__(self, *args, **kwargs):
         super(MorphOvumSkill, self).__init__(*args, **kwargs)
@@ -55,6 +62,24 @@ class MorphOvumSkill(Skill):
 
     ##################################################################
     #
+    #   Permissions
+    #       The bot holds the radio's admin password, so it has to decide
+    #       who may use it. With no allowed_users set, nobody can.
+    #
+    ##################################################################
+    def is_allowed(self, message):
+        # user_id is the account's full id. The display name in message.user can be set to anything
+        if message.user_id not in (self.config.get('allowed_users') or []):
+            return False
+        allowed_rooms = self.config.get('allowed_rooms')
+        return not allowed_rooms or message.target in allowed_rooms
+
+    async def refuse(self, message):
+        await message.respond(Message(text='Sorry, you are not allowed to control the radio'))
+
+
+    ##################################################################
+    #
     #   2. MorphOvum
     #       MorphOvum interaction functionality
     #
@@ -80,9 +105,9 @@ class MorphOvumSkill(Skill):
     def append_webpage(self, text):
         return '🎵 ' + self.config.get('morphovum_webpage_link') + ' 🎵 ' + text + ' 🎵'
 
-    async def api_request(self, api_call, arg=None): 
+    async def api_request(self, api_call, arg=None, retry=True): 
         '''api request'''
-        if api_call in self.api_methods:
+        if api_call in (self.api_methods or {}):
             url = self.config.get('morphovum_api_link') + api_call.replace('_', '/')
             if self.api_methods[api_call]['arg']:
                 output = json.loads(self.session.post(
@@ -98,9 +123,9 @@ class MorphOvumSkill(Skill):
 
             if output['err']:
                 if output['msg'] == 'requires admin privileges':
-                    self.auth()
-                    await self.api_request(api_call, arg)
-                    return
+                    # The login expired or the radio restarted. Log in again, but only once
+                    if retry and self.auth():
+                        return await self.api_request(api_call, arg, retry=False)
                 output = 'Error: ' + output['msg']
 
             else:
@@ -110,6 +135,9 @@ class MorphOvumSkill(Skill):
     
     @match_regex('^!mo reauth$')
     async def re_auth(self, message):
+        if not self.is_allowed(message):
+            await self.refuse(message)
+            return
         self.auth()
 
     @match_crontab('0 0 1 * *', timezone="Europe/Zurich")
@@ -143,6 +171,10 @@ class MorphOvumSkill(Skill):
 
     @match_regex('^!skip$')
     async def skip_song(self, message):
+        if not self.is_allowed(message):
+            await self.refuse(message)
+            return
+
         song_data = json.loads(self.session.get(self.config.get('morphovum_api_link') + 'music/skip').text)
         if song_data['err']:
             msg = 'Error: ' + str(song_data['msg'])
@@ -171,7 +203,11 @@ class MorphOvumSkill(Skill):
 
         api_call += message.entities['command']['value']
 
-        if api_call in self.api_methods:
+        if api_call not in PUBLIC_COMMANDS and not self.is_allowed(message):
+            await self.refuse(message)
+            return
+
+        if api_call in (self.api_methods or {}):
             if self.api_methods[api_call]['arg']:
                 output = await self.api_request(api_call, arg=message.entities['arg']['value'])
             else:
