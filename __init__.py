@@ -99,7 +99,7 @@ class MorphOvumSkill(Skill):
         except:
             authed = False
         if authed and not self.api_methods:
-            self.api_methods = json.loads(self.session.get(self.config.get('morphovum_api_link') + '/help').text)['data']
+            self.api_methods = json.loads(self.session.get(self.config.get('morphovum_api_link') + 'help').text)['data']
         return authed
 
     def append_webpage(self, text):
