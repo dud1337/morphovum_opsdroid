@@ -8,13 +8,16 @@ from opsdroid.skill import Skill
 from opsdroid.matchers import match_regex, match_crontab, match_event, match_always
 from opsdroid.events import Message, Reaction, Image
 from random import choice, randint
-from asyncio import sleep
+from asyncio import create_task, sleep, to_thread
 
 import datetime
 import json
+import logging
 import requests
 import sched
 from hashlib import sha256
+
+_LOGGER = logging.getLogger(__name__)
 
 # Commands that only read what is playing. Everything else needs an allowed user
 PUBLIC_COMMANDS = {
@@ -28,9 +31,9 @@ class MorphOvumSkill(Skill):
         super(MorphOvumSkill, self).__init__(*args, **kwargs)
         self.session = requests.Session()
         self.api_methods = None
-        self.auth()
-
         self.bot_was_last_message = False
+        self.background_tasks = set()
+        self.auth()
 
 
     ##################################################################
@@ -52,6 +55,21 @@ class MorphOvumSkill(Skill):
             self.bot_was_last_message = True
         else:
             pass
+
+    def run_later(self, coro):
+        '''
+        run a slow job in the background.
+        opsdroid runs timed jobs one after another, so a job that sleeps
+        would hold up the timed jobs of every skill
+        '''
+        task = create_task(coro)
+        self.background_tasks.add(task)
+        task.add_done_callback(self.finished_later)
+
+    def finished_later(self, task):
+        self.background_tasks.discard(task)
+        if not task.cancelled() and task.exception():
+            _LOGGER.error('Timed job failed', exc_info=task.exception())
 
 
     @match_always
@@ -84,47 +102,57 @@ class MorphOvumSkill(Skill):
     #       MorphOvum interaction functionality
     #
     ##################################################################
+    def fetch(self, path, data=None):
+        '''blocking request to the api. posts if there is data'''
+        url = self.config.get('morphovum_api_link') + path
+        if data is None:
+            response = self.session.get(url, timeout=10)
+        else:
+            response = self.session.post(url, data=data, timeout=10)
+        return json.loads(response.text)
+
     def auth(self):
-        self.session.post(
-            self.config.get('morphovum_api_link') + 'admin',
-            data={
-                'password_hash':sha256(self.config.get('morphovum_admin_cred').encode('utf-8')).hexdigest()
-            }
-        )
+        '''log in. returns False when the radio is down or refuses the login'''
         try:
-            response = self.session.get(
-                self.config.get('morphovum_api_link') + 'admin'
+            self.session.post(
+                self.config.get('morphovum_api_link') + 'admin',
+                data={
+                    'password_hash':sha256(self.config.get('morphovum_admin_cred').encode('utf-8')).hexdigest()
+                },
+                timeout=10
             )
-            authed = json.loads(response.text)['data']
-        except:
+            authed = self.fetch('admin')['data']
+            if authed and not self.api_methods:
+                self.api_methods = self.fetch('help')['data']
+        except Exception as error:
+            _LOGGER.error('Could not log in to the radio: %s', error)
             authed = False
-        if authed and not self.api_methods:
-            self.api_methods = json.loads(self.session.get(self.config.get('morphovum_api_link') + 'help').text)['data']
         return authed
+
+    async def load_api_methods(self):
+        '''the radio may have been down when the bot started'''
+        if not self.api_methods:
+            await to_thread(self.auth)
+        return self.api_methods or {}
 
     def append_webpage(self, text):
         return '🎵 ' + self.config.get('morphovum_webpage_link') + ' 🎵 ' + text + ' 🎵'
 
     async def api_request(self, api_call, arg=None, retry=True): 
         '''api request'''
-        if api_call in (self.api_methods or {}):
-            url = self.config.get('morphovum_api_link') + api_call.replace('_', '/')
+        if api_call in await self.load_api_methods():
+            path = api_call.replace('_', '/')
             if self.api_methods[api_call]['arg']:
-                output = json.loads(self.session.post(
-                    url,
-                    data={
-                        self.api_methods[api_call]['arg']:arg,
-                    }
-                ).text)
+                output = await to_thread(
+                    self.fetch, path, {self.api_methods[api_call]['arg']:arg}
+                )
             else:
-                output = json.loads(self.session.get(
-                    url
-                ).text)
+                output = await to_thread(self.fetch, path)
 
             if output['err']:
                 if output['msg'] == 'requires admin privileges':
                     # The login expired or the radio restarted. Log in again, but only once
-                    if retry and self.auth():
+                    if retry and await to_thread(self.auth):
                         return await self.api_request(api_call, arg, retry=False)
                 output = 'Error: ' + output['msg']
 
@@ -138,13 +166,16 @@ class MorphOvumSkill(Skill):
         if not self.is_allowed(message):
             await self.refuse(message)
             return
-        self.auth()
+        await to_thread(self.auth)
 
     @match_crontab('0 0 1 * *', timezone="Europe/Zurich")
     #@match_crontab('* * * * *', timezone="Europe/Zurich")
     async def say_song_interval(self, event):
+        self.run_later(self.say_song_later())
+
+    async def say_song_later(self):
         await sleep(60 * randint(1, 60 * 24 * 30))
-        song_data = json.loads(self.session.get(self.config.get('morphovum_api_link') + 'music/currenttrack').text)
+        song_data = await to_thread(self.fetch, 'music/currenttrack')
 
         if song_data['err']:
             msg = 'Error: ' + song_data['msg']
@@ -155,7 +186,7 @@ class MorphOvumSkill(Skill):
 
     @match_regex('^!s$')
     async def say_song(self, message):
-        song_data = json.loads(self.session.get(self.config.get('morphovum_api_link') + 'music/currenttrack').text)
+        song_data = await to_thread(self.fetch, 'music/currenttrack')
         if song_data['err']:
             msg = 'Error: ' + str(song_data['msg'])
         elif song_data['data']['is_playing']:
@@ -175,7 +206,7 @@ class MorphOvumSkill(Skill):
             await self.refuse(message)
             return
 
-        song_data = json.loads(self.session.get(self.config.get('morphovum_api_link') + 'music/skip').text)
+        song_data = await to_thread(self.fetch, 'music/skip')
         if song_data['err']:
             msg = 'Error: ' + str(song_data['msg'])
         else:
@@ -187,7 +218,7 @@ class MorphOvumSkill(Skill):
             )
         )
 
-    @match_regex('^!mo (?P<player>(a|ambience)|(m|music)|(c|clips)|(playlist))[ _]{1}(?P<command>[\w_]+) ?(?P<arg>.+)?$')
+    @match_regex(r'^!mo (?P<player>(a|ambience)|(m|music)|(c|clips)|(playlist))[ _]{1}(?P<command>[\w_]+) ?(?P<arg>.+)?$')
     async def called_api_request(self, message):
         api_call = ''
 
@@ -207,7 +238,7 @@ class MorphOvumSkill(Skill):
             await self.refuse(message)
             return
 
-        if api_call in (self.api_methods or {}):
+        if api_call in await self.load_api_methods():
             if self.api_methods[api_call]['arg']:
                 output = await self.api_request(api_call, arg=message.entities['arg']['value'])
             else:
